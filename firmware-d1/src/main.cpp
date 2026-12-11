@@ -1,26 +1,23 @@
-// ESP8266 D1 wake-polling firmware (deep-sleep variant, with serial logging).
+// ESP8266 D1 wake-polling firmware (light-sleep variant, with serial logging).
 //
-// The board deep-sleeps between polls. Each wake it joins the home WiFi,
-// syncs time by NTP (needed to validate the TLS certificate's dates), asks
-// president's polling endpoint (president/wol/server.py, behind traefik TLS)
-// whether a wake was requested, sends a Wake-on-LAN magic packet for bastion
-// if so, and deep-sleeps again. Average draw is dominated by the ~10 s of
-// WiFi+NTP+TLS per wake; at a 30 s sleep that is ~0.1 W board-level, less
-// with a longer interval.
+// The board stays associated to the home WiFi in light-sleep between polls:
+// every 30 s it asks president's polling endpoint (president/wol/server.py,
+// behind traefik TLS) whether a wake was requested, sends a Wake-on-LAN
+// magic packet for bastion if so, and light-sleeps again. Each cycle logs
+// resource telemetry (heap, largest free block, fragmentation, stack) to
+// serial so headroom for additional tasks can be judged from the logs.
 //
-// HARDWARE REQUIREMENT: the deep-sleep timer wake fires only if GPIO16 (D0)
-// is wired to RST. On the confirmed board that trace is absent (proven on
-// the bench: exactly one poll per reset, then no wake), so a jumper wire
-// D0 -> RST must be fitted for timer wake to work. Without it the board
-// polls once after each power-on/reset and then stays asleep.
-//
-// Every wake logs its full cycle to the serial console (boot/reset reason,
-// WiFi, NTP, TLS, poll result, magic packet, sleeping) and flushes before
-// sleeping, so attaching USB serial at any point shows the next wake's log.
-// With no serial cable attached the prints cost effectively nothing.
+// Why light sleep, not deep sleep: bench-verified on the confirmed board
+// that the deep-sleep timer wake never fires (GPIO16/D0 is not routed to RST
+// on this clone; exactly one poll per reset). The deep-sleep variant would
+// need a D0->RST jumper wire. Light sleep needs no jumper and keeps the
+// WiFi/NTP state between polls, at a higher idle draw (~0.14 W board-level
+// as built, vs ~0.12 W for deep sleep at the same 30 s interval — deep
+// sleep's advantage mostly evaporates because it redoes WiFi+NTP+TLS on
+// every wake).
 //
 // Fail-closed throughout: no WiFi, no valid time, no validated TLS session,
-// or a non-200 poll response all mean "send nothing, sleep, retry next poll".
+// or a non-200 poll response all mean "send nothing, wait, retry next poll".
 #include <Arduino.h>
 #include <ESP8266WiFi.h>
 #include <WiFiClientSecureBearSSL.h>
@@ -30,7 +27,7 @@
 #include "secrets.h"
 #include "isrg_root_x1.h"
 
-static const unsigned long long POLL_INTERVAL_US = 30ULL * 1000000ULL;
+static const unsigned long POLL_INTERVAL_S = 30;
 
 // Bastion's LAN identity (same values as the ESP32-C3 firmware's Kconfig).
 static const uint8_t BASTION_MAC[6] = {0x14, 0xdd, 0xa9, 0x7c, 0x95, 0xfe};
@@ -38,7 +35,7 @@ static const char BASTION_IP[] = "172.29.155.153";
 static const char BROADCAST_IP[] = "172.29.155.255";
 
 static void logLine(const char *fmt, ...) {
-    char buf[192];
+    char buf[256];
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(buf, sizeof(buf), fmt, ap);
@@ -46,17 +43,10 @@ static void logLine(const char *fmt, ...) {
     Serial.println(buf);
 }
 
-static void sleepNow(const char *why) {
-    logLine("[wol-d1] sleeping %llu s (%s)", POLL_INTERVAL_US / 1000000ULL, why);
-    Serial.flush();
-    digitalWrite(LED_BUILTIN, HIGH); // active-low LED: off
-    WiFi.disconnect(true);
-    WiFi.mode(WIFI_OFF);
-    delay(50);
-    ESP.deepSleep(POLL_INTERVAL_US, WAKE_RF_DEFAULT);
-    while (true) {
-        delay(1000); // never reached: deepSleep does not return
-    }
+static void logResources(const char *tag) {
+    logLine("[res] %s heap=%u maxblock=%u frag=%u%% contstack=%u", tag,
+            ESP.getFreeHeap(), ESP.getMaxFreeBlockSize(),
+            ESP.getHeapFragmentation(), ESP.getFreeContStack());
 }
 
 static bool connectWifi() {
@@ -79,7 +69,10 @@ static bool connectWifi() {
     return true;
 }
 
-static bool waitForNtp() {
+static bool ensureTime() {
+    if (time(nullptr) >= 1700000000L) {
+        return true;
+    }
     configTime(0, 0, "pool.ntp.org", "time.nist.gov");
     // Any plausible date after 2023 means SNTP has synced; TLS certificate
     // validation against the wildcard cert depends on this being right.
@@ -116,45 +109,103 @@ static void sendWol() {
 }
 
 // Returns true only on an HTTP 200 whose body says wake:true.
+// The TLS client and its trust anchors are created once and reused: tearing
+// them down and re-parsing the anchor every poll churned the heap (measured
+// ~2 KB lost and rising fragmentation per cycle), which would exhaust RAM
+// in hours. The response is read into a fixed stack buffer for the same
+// reason — no String reallocations in the steady-state loop.
 static bool pollWakeRequested() {
     if (strlen(WOL_DEVICE_TOKEN) < 32) {
         logLine("[wol-d1] no device token in secrets.h");
         return false;
     }
-    BearSSL::WiFiClientSecure client;
-    client.setTrustAnchors(new BearSSL::X509List(ISRG_ROOT_X1));
-    client.setBufferSizes(2048, 2048);
+    static BearSSL::WiFiClientSecure client;
+    static bool clientReady = false;
+    if (!clientReady) {
+        client.setTrustAnchors(new BearSSL::X509List(ISRG_ROOT_X1));
+        client.setBufferSizes(2048, 2048);
+        clientReady = true;
+    }
+    time_t t0 = time(nullptr);
     client.setTimeout(15000);
-    logLine("[wol-d1] TLS to %s (free heap %u) ...", WOL_HOST, ESP.getFreeHeap());
+    logResources("pre-TLS");
     if (!client.connect(WOL_HOST, 443)) {
         logLine("[wol-d1] TLS connect failed (cert validation or network)");
         return false;
     }
-    client.print(String("GET /poll HTTP/1.1\r\nHost: ") + WOL_HOST +
-                 "\r\nX-Wake-Device-Token: " + WOL_DEVICE_TOKEN +
-                 "\r\nConnection: close\r\n\r\n");
+    logResources("TLS-up");
+    char req[256];
+    int reqLen = snprintf(req, sizeof(req),
+                          "GET /poll HTTP/1.1\r\nHost: %s\r\n"
+                          "X-Wake-Device-Token: %s\r\nConnection: close\r\n\r\n",
+                          WOL_HOST, WOL_DEVICE_TOKEN);
+    client.write((const uint8_t *)req, reqLen);
 
-    String resp;
-    unsigned long start = millis();
-    while (millis() - start < 15000) {
+    static char resp[1024];  // traefik+python headers alone are ~530 bytes
+    size_t respLen = 0;
+    resp[0] = '\0';
+    time_t deadline = t0 + 20;
+    time_t lastRx = t0;
+    while (time(nullptr) < deadline) {
+        bool got = false;
         while (client.available()) {
-            resp += (char)client.read();
+            int c = client.read();
+            if (c < 0) {
+                break;
+            }
+            got = true;
+            if (respLen < sizeof(resp) - 1) {
+                resp[respLen++] = (char)c;
+                resp[respLen] = '\0';
+            }
         }
-        if (!client.connected() && resp.length() > 0) {
+        if (got) {
+            lastRx = time(nullptr);
+        }
+        // Complete only when the JSON body is fully in: the server closes
+        // after the body, but client.connected() can drop before the last
+        // TLS record is decrypted, so it must not end the read by itself.
+        const char *wakeAt = strstr(resp, "\"wake\":");
+        if (wakeAt && strchr(wakeAt, '}')) {
+            break;
+        }
+        if (respLen > 0 && !client.connected() && !client.available() &&
+            time(nullptr) - lastRx >= 2) {
             break;
         }
         delay(20);
     }
     client.stop();
-    if (resp.length() == 0) {
-        logLine("[wol-d1] empty poll response");
+    long dur = (long)(time(nullptr) - t0);
+    logResources("post-poll");
+    if (respLen == 0) {
+        logLine("[wol-d1] empty poll response after %lds", dur);
         return false;
     }
-    String firstLine = resp.substring(0, resp.indexOf('\r'));
-    bool wake = resp.indexOf("\"wake\":true") >= 0;
-    logLine("[wol-d1] poll response: %s -> wake=%s", firstLine.c_str(),
-            wake ? "true" : "false");
-    return firstLine.indexOf("200") >= 0 && wake;
+    char firstLine[24];
+    const char *eol = strstr(resp, "\r\n");
+    size_t flLen = eol ? (size_t)(eol - resp) : strlen(resp);
+    if (flLen >= sizeof(firstLine)) {
+        flLen = sizeof(firstLine) - 1;
+    }
+    memcpy(firstLine, resp, flLen);
+    firstLine[flLen] = '\0';
+    bool wake = strstr(resp, "\"wake\":true") != nullptr;
+    const char *bodyAt = strstr(resp, "\r\n\r\n");
+    logLine("[wol-d1] poll response: %s -> wake=%s (tls+http %lds, %u bytes, body=%s)",
+            firstLine, wake ? "true" : "false", dur, (unsigned)respLen,
+            bodyAt ? bodyAt + 4 : "(none)");
+    return strstr(firstLine, "200") != nullptr && wake;
+}
+
+static void idleWait() {
+    logLine("[wol-d1] sleeping %lu s (light sleep)", POLL_INTERVAL_S);
+    Serial.flush();
+    digitalWrite(LED_BUILTIN, HIGH); // off (active-low)
+    for (unsigned long i = 0; i < POLL_INTERVAL_S; i++) {
+        delay(1000); // light-sleeps between DTIM wakes when enabled in setup
+    }
+    digitalWrite(LED_BUILTIN, LOW); // on while working
 }
 
 void setup() {
@@ -162,24 +213,29 @@ void setup() {
     digitalWrite(LED_BUILTIN, HIGH); // off (active-low)
     Serial.begin(115200);
     delay(200);
-    logLine("[wol-d1] boot: reset=%s chip=0x%08x flash=%u mac=%s heap=%u",
+    logLine("[wol-d1] boot: reset=%s chip=0x%08x flash=%u mac=%s cpu=%uMHz sketch=%u freeSketch=%u",
             ESP.getResetReason().c_str(), ESP.getChipId(), ESP.getFlashChipSize(),
-            WiFi.macAddress().c_str(), ESP.getFreeHeap());
-    digitalWrite(LED_BUILTIN, LOW); // on while working
-
-    if (!connectWifi()) {
-        sleepNow("wifi failed");
-    }
-    if (!waitForNtp()) {
-        sleepNow("ntp failed");
-    }
-    if (pollWakeRequested()) {
-        sendWol();
-        sleepNow("wake sent");
-    }
-    sleepNow("no wake pending");
+            WiFi.macAddress().c_str(), ESP.getCpuFreqMHz(), ESP.getSketchSize(),
+            ESP.getFreeSketchSpace());
+    logResources("boot");
+    // Light sleep between DTIM beacons while associated: the CPU pauses
+    // instead of busy-delaying, which is what makes the 30 s idle cheap
+    // without needing the (unwired on this clone) deep-sleep timer.
+    WiFi.setSleepMode(WIFI_LIGHT_SLEEP);
 }
 
 void loop() {
-    delay(1000); // unreachable: setup always ends in deepSleep
+    digitalWrite(LED_BUILTIN, LOW); // on while working
+    if (WiFi.status() != WL_CONNECTED && !connectWifi()) {
+        idleWait();
+        return;
+    }
+    if (!ensureTime()) {
+        idleWait();
+        return;
+    }
+    if (pollWakeRequested()) {
+        sendWol();
+    }
+    idleWait();
 }

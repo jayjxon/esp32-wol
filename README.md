@@ -92,26 +92,32 @@ wake page / president caller
 president wol service (president/wol/)   remembers "wake pending" 5 min
         ^  GET /poll every 30 s (device token, TLS validated by the D1)
         |
-ESP8266 D1 (firmware-d1/)  deep-sleeps 30 s between polls
+ESP8266 D1 (firmware-d1/)  light-sleeps 30 s between polls
         |  Wake-on-LAN magic packet (LAN broadcast + unicast)
         v
 bastion                             wakes, tailscale + services return
 ```
 
-- **Firmware** (`firmware-d1/`, PlatformIO via the project flake): each wake
-  joins WiFi, syncs NTP (needed for TLS date validation), opens TLS to
+- **Firmware** (`firmware-d1/`, PlatformIO via the project flake): the board
+  stays associated in light-sleep between polls. Each cycle it syncs/keeps
+  NTP time (needed for TLS date validation), opens TLS to
   `wol.stuff.jjay.dev` validating the chain against ISRG Root X1 (the anchor
   for traefik's Let's Encrypt wildcard), polls with the device token, sends
-  the magic packet if `wake:true`, logs the whole cycle to serial, and
-  deep-sleeps 30 s. Every failure path is fail-closed: no WiFi/time/TLS/200
-  means no packet. Average draw as built is ~0.12 W at a 30 s interval,
-  dominated by the ~12 s of WiFi+NTP+TLS per wake.
-- **Hardware requirement:** the deep-sleep timer wake only fires with GPIO16
-  (header pin **D0**) wired to **RST**. On the confirmed clone that trace is
-  absent — bench-proven: exactly one poll per reset — so a jumper wire
-  D0 → RST must be fitted (board unplugged; with the antenna end up the left
-  row runs RST, A0, D0; bridge RST↔D0, skipping A0). Without it the board
-  polls once per power-on/reset and then stays asleep.
+  the magic packet if `wake:true`, logs the whole cycle including resource
+  telemetry (heap/stack/fragmentation) to serial, and light-sleeps 30 s.
+  Every failure path is fail-closed: no WiFi/time/TLS/200 means no packet.
+  The TLS client and trust anchors are reused across polls and the response
+  uses a fixed buffer — recreating them per poll measurably eroded the heap
+  (~2 KB/cycle); steady-state heap is now flat (~39 KB idle, ~31 KB during
+  TLS, 5–7% fragmentation). Sketch is 402 KB of the 1 MB app partition.
+  Average draw as built is ~0.15 W (TLS poll is ~7 s of every ~37 s cycle).
+- **Why light sleep, not deep sleep:** the deep-sleep variant was built and
+  bench-proven not to wake on the confirmed clone — exactly one poll per
+  reset — because GPIO16 (header pin **D0**) is not routed to **RST** there.
+  Deep-sleep timer wake would need a D0→RST jumper wire fitted. Light sleep
+  needs no jumper and keeps WiFi/NTP state between polls; as built its draw
+  (~0.15 W) is close to deep sleep's (~0.12 W at the same interval, since
+  deep sleep redoes WiFi+NTP+TLS every wake).
 - **President service** (`president/wol/`, standalone compose project deployed
   at `/srv/apps/wol` on the existing `traefik` network): only three exact
   traefik routes reach it — `GET /poll`, `POST /request`, `GET /healthz` —
@@ -133,10 +139,11 @@ nix develop -c pio run -d firmware-d1
 nix develop -c pio run -d firmware-d1 -t upload --upload-port /dev/ttyUSB0
 ```
 
-Remaining manual steps: fit the D0→RST jumper, move the board to always-on
+Remaining manual steps: move the board to always-on
 LAN power (router USB or any 5 V supply on the same WiFi network — bastion's
 own USB depends on BIOS ErP), enable **Wake by PCI-E/PME** with ErP off in
-bastion's BIOS, then a supervised suspend → wake test.
+bastion's BIOS, then a supervised suspend → wake test. (Optionally, fitting
+a D0→RST jumper would allow revisiting the deep-sleep variant.)
 
 ## President side
 

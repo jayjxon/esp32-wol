@@ -14,9 +14,10 @@ Working notes for this repo.
     -   `firmware-d1/` — the ESP8266 D1 board actually on hand (confirmed
         ESP8266EX, 4 MB flash, CH340 on `/dev/ttyUSB0`): a polling design —
         deep-sleep, wake, check president over HTTPS, send WoL if asked.
-        Built/flashed with PlatformIO from the flake. Deep-sleep timer wake
-        requires a D0 (GPIO16) → RST jumper wire fitted on the confirmed clone
-        (bench-proven absent there).
+        Built/flashed with PlatformIO from the flake. Current firmware is the
+        light-sleep polling loop (no jumper needed); the deep-sleep variant
+        needs a D0 (GPIO16) → RST jumper on the confirmed clone (bench-proven
+        absent there).
 -   **No secrets in the repo.** WiFi credentials and tokens live only in
     git-ignored files (`firmware/sdkconfig.credentials`,
     `firmware-d1/include/secrets.h`, president's `wake.env`); the committed
