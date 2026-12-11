@@ -1,0 +1,27 @@
+menu "WoL Broker"
+
+    config WOL_TOKEN
+        string "Wake trigger token (must match president/wake_bastion.py)"
+        default "change-me"
+        help
+            The UDP trigger payload is "WAKE <token>". It travels inside the
+            WireGuard tunnel, but the token is what stops any other tailnet
+            device from waking the host. Set it in sdkconfig.credentials.
+
+    config WOL_TRIGGER_PORT
+        int "UDP trigger port (on the tailnet interface)"
+        default 9000
+
+    config WOL_BASTION_MAC
+        string "Bastion MAC address"
+        default "14:dd:a9:7c:95:fe"
+
+    config WOL_BASTION_IP
+        string "Bastion LAN IP (unicast fallback destination)"
+        default "172.29.155.153"
+
+    config WOL_BROADCAST_IP
+        string "LAN directed broadcast address"
+        default "172.29.155.255"
+
+endmenu

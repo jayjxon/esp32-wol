@@ -1,0 +1,23 @@
+# Headscale control plane (president). The Noise key below is Headscale's
+# public key from https://connect.stuff.jjay.dev/key?v=131 (strip `mkey:`) —
+# public information, safe to commit. MicroLink pins it; if Headscale's key
+# ever rotates, update this value and reflash.
+CONFIG_ML_CTRL_HOST="connect.stuff.jjay.dev"
+CONFIG_ML_CTRL_NOISE_PUBKEY_HEX="8bda7d4be3fd86e874502710229398fc1546015246611ccae8c54e909ca38f05"
+CONFIG_ML_CTRL_TLS=y
+CONFIG_ML_CTRL_STREAMING_MAP_FETCH=y
+
+# ESP32-C3 has no PSRAM: coordination buffers sized for a small tailnet
+# (~25 peers at 64 KB), and few simultaneous WireGuard tunnels.
+CONFIG_ML_H2_BUFFER_SIZE_KB=64
+CONFIG_ML_JSON_BUFFER_SIZE_KB=64
+CONFIG_ML_MAX_PEERS=8
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=8
+CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=16
+CONFIG_LWIP_TCPIP_RECVMBOX_SIZE=64
+CONFIG_PARTITION_TABLE_SINGLE_APP_LARGE=y
+
+# Automatic light sleep between DTIM wakes (see main.c). The broker only has
+# to be reachable within a few hundred ms, so modem sleep is the right trade.
+CONFIG_PM_ENABLE=y
+CONFIG_FREERTOS_USE_TICKLESS_IDLE=y

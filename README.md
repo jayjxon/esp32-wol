@@ -1,0 +1,119 @@
+# esp32-wol — wake bastion from the tailnet via an ESP32-C3 broker
+
+Bastion is an always-on home server we want to suspend (or power off) when
+idle. The problem: once asleep it can't receive the request that wakes it.
+This repo solves that with a ~0.1 W ESP32-C3 that never sleeps:
+
+```
+browser / anything on the tailnet
+        |
+        v
+president (VPS, always on)          president/wake_bastion.py
+        |  token-checked UDP over the WireGuard tunnel
+        v
+ESP32-C3 broker (MicroLink)         firmware/  — joins the tailnet,
+        |                             listens on UDP 9000
+        |  Wake-on-LAN magic packet (LAN broadcast + unicast)
+        v
+bastion                             wakes, tailscale + services return
+```
+
+The ESP32 is a full tailnet node (MicroLink, a Tailscale-protocol client for
+ESP-IDF, pointed at our [Headscale](https://headscale.net) control plane), so
+the trigger crosses the same encrypted tunnel as everything else and needs
+no port forwards, exposes nothing new beyond the tailnet, and works while
+bastion is completely off. The president-side caller is also where a human
+facing wake *page* would live, since president is always reachable.
+
+## Hardware / power
+
+- Any ESP32-C3 board (tested target; no PSRAM — buffers are sized for it in
+  `firmware/sdkconfig.defaults`).
+- Power: router USB port, any 5 V supply, or bastion's own standby USB
+  (live in S3/soft-off while ErP is disabled; adds ~0.1 W to the suspended
+  draw). Modem sleep + automatic light sleep keep idle draw around
+  0.1–0.25 W depending on board/converter losses.
+- Bastion BIOS prerequisites: **Wake by PCI-E/PME enabled**, **ErP
+  disabled** (needed for WoL from soft-off; suspend-to-RAM wakes either way).
+
+## Firmware build & flash
+
+Requires ESP-IDF v5.3+. Either the native install
+(https://docs.espressif.com/projects/esp-idf/en/stable/esp32/get-started/)
+or the Docker image (used to verify this repo):
+
+```bash
+cd firmware
+cp sdkconfig.credentials.example sdkconfig.credentials
+# edit: WiFi SSID/password (2.4 GHz), CONFIG_WOL_TOKEN=<shared token>
+# CONFIG_ML_TAILSCALE_AUTH_KEY may stay empty (interactive registration)
+
+# native:
+idf.py set-target esp32c3 build flash monitor
+
+# docker (device is typically /dev/ttyACM0 on Linux):
+docker run --rm -it --device=/dev/ttyACM0 \
+  -v "$PWD:/project" -w /project espressif/idf:v5.3 \
+  idf.py -p /dev/ttyACM0 build flash monitor
+```
+
+`sdkconfig.defaults` already carries the Headscale coordinates: host
+`connect.stuff.jjay.dev`, TLS on, streaming map fetch, and the pinned
+Noise public key (public information, from
+`https://connect.stuff.jjay.dev/key?v=131`; if Headscale's key ever
+rotates, update it there and reflash).
+
+### First registration
+
+With an empty auth key the serial log prints a login URL on first boot:
+
+```
+wol-broker: register this device: https://connect.stuff.jjay.dev/register/…
+```
+
+On president: `headscale auth register --auth-id <id from the URL> --user <id>`
+(user id from `headscale users list`; ours is display name `jayjxon`).
+Node keys persist in NVS — registration happens once. Disable key expiry
+for the node in Headscale so it doesn't drop off after 180 days.
+The serial log then shows `connected, VPN IP 100.x.y.z, listening for
+triggers on UDP 9000`; note that IP for the president side.
+
+## President side
+
+```bash
+sudo install -d -m 700 /srv/apps/wol
+sudo cp president/wake_bastion.py /srv/apps/wol/
+sudo cp president/wake.env.example /srv/apps/wol/wake.env   # fill in IP + token
+sudo chmod 600 /srv/apps/wol/wake.env
+
+/srv/apps/wol/wake_bastion.py            # send the magic packet
+/srv/apps/wol/wake_bastion.py --wait 180 # and wait for bastion's SSH to answer
+```
+
+Test end to end: suspend bastion (`systemctl suspend`), run the caller with
+`--wait`, watch bastion come back. Serial log on the ESP32 shows each stage
+(`valid wake trigger from …`, `magic packet sent for …`).
+
+## Security notes
+
+- The trigger payload is `WAKE <token>`; the token is checked in firmware
+  (`CONFIG_WOL_TOKEN`, same value as `WOL_TOKEN` in president's `wake.env`).
+  It travels inside WireGuard either way — the token stops any other
+  tailnet device from waking the host.
+- Suggested Headscale policy tightening: restrict UDP/9000 to the president
+  node only, since nothing else should ever talk to the broker.
+- The broker deliberately has no other listeners (no HTTP server): the
+  smallest possible surface for a device whose only job is to power
+  another machine on.
+
+## Troubleshooting
+
+- **No "connected" in serial log:** check WiFi credentials/2.4 GHz band;
+  check `CONFIG_ML_CTRL_HOST` resolves and the Noise key matches
+  (`curl https://connect.stuff.jjay.dev/key?v=131`).
+- **Trigger logged but bastion doesn't wake:** WoL not armed — BIOS
+  Wake-by-PCIe/PME on, ErP off; test with `wakeonlan 14:dd:a9:7c:95:fe`
+  from any LAN host while bastion is suspended.
+- **Caller times out waiting:** bastion may be waking slowly (cold boot is
+  ~1 min on the Crosshair V) — raise `--wait`, and watch the ESP32 serial
+  log to confirm the magic packet was actually sent.

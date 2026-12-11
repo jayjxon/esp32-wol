@@ -1,0 +1,6 @@
+firmware/build/
+firmware/sdkconfig
+firmware/sdkconfig.credentials
+president/wake.env
+__pycache__/
+*.pyc
