@@ -1,6 +1,8 @@
 firmware/build/
 firmware/sdkconfig
 firmware/sdkconfig.credentials
+firmware-d1/.pio/
+firmware-d1/include/secrets.h
 president/wake.env
 __pycache__/
 *.pyc

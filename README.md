@@ -78,6 +78,33 @@ for the node in Headscale so it doesn't drop off after 180 days.
 The serial log then shows `connected, VPN IP 100.x.y.z, listening for
 triggers on UDP 9000`; note that IP for the president side.
 
+## ESP8266 D1 board (polling variant) — stage 1
+
+The board actually on hand is a D1-class board with a micro-USB connector,
+confirmed over USB as an **ESP8266EX** with 4 MB flash behind a CH340 bridge
+(`/dev/ttyUSB0`). An ESP8266 cannot run MicroLink/WireGuard, so this variant
+uses polling instead: deep-sleep, wake every ~30 s, ask president over HTTPS
+whether a wake was requested, and send the magic packet if so. Average draw
+is ~0.05 W at a 30 s interval (vs ~0.15 W for the always-listening ESP32-C3).
+
+`firmware-d1/` currently holds the stage-1 bench firmware: serial banner with
+chip details, a WiFi scan, an optional connection attempt (credentials in the
+git-ignored `firmware-d1/include/secrets.h`), and a heartbeat loop. Build and
+flash it through the project flake:
+
+```bash
+cp firmware-d1/include/secrets.h.example firmware-d1/include/secrets.h
+# edit secrets.h: WIFI_SSID / WIFI_PASSWORD (2.4 GHz home LAN)
+
+nix develop -c pio run -d firmware-d1
+nix develop -c pio run -d firmware-d1 -t upload --upload-port /dev/ttyUSB0
+nix develop -c pio run -d firmware-d1 -t monitor --port /dev/ttyUSB0
+```
+
+Next inputs needed from the owner: which SSID from the scan is the home
+2.4 GHz network, and its password. After that: the polling firmware itself
+and the small president-side polling endpoint it checks.
+
 ## President side
 
 ```bash
