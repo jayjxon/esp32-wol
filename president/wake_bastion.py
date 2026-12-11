@@ -10,16 +10,23 @@ Config (env vars, or KEY=VALUE lines in --config, default
 /srv/apps/wol/wake.env):
     WOL_BROKER_IP   the broker's tailnet IPv4 (from Headscale's node list)
     WOL_TOKEN       shared secret, must match firmware CONFIG_WOL_TOKEN
+    WOL_ADMIN_TOKEN admin token for the D1 polling endpoint (president/wol/)
+    WOL_SERVICE_URL polling service base URL (default http://127.0.0.1:8091,
+                    the wol container's host-loopback port on president)
 
 Usage:
-    wake_bastion.py                # fire the magic packet, exit
+    wake_bastion.py                # UDP trigger to the ESP32-C3 broker
     wake_bastion.py --wait 180     # also wait until bastion answers on SSH
+    wake_bastion.py --request-wake # D1 path: ask the polling service to wake
+                                   # bastion on the D1's next poll (<=30 s)
 """
 import argparse
+import json
 import os
 import socket
 import sys
 import time
+import urllib.request
 
 
 def load_config(path):
@@ -30,10 +37,32 @@ def load_config(path):
             if line and not line.startswith("#") and "=" in line:
                 k, v = line.split("=", 1)
                 cfg[k.strip()] = v.strip().strip('"').strip("'")
-    for key in ("WOL_BROKER_IP", "WOL_TOKEN", "WOL_BROKER_PORT", "BASTION_IP"):
+    for key in ("WOL_BROKER_IP", "WOL_TOKEN", "WOL_BROKER_PORT", "BASTION_IP",
+                "WOL_ADMIN_TOKEN", "WOL_SERVICE_URL"):
         if os.environ.get(key):
             cfg[key] = os.environ[key]
     return cfg
+
+
+def request_wake(cfg):
+    """Ask the D1 polling service (president/wol/) to wake bastion."""
+    admin_token = cfg.get("WOL_ADMIN_TOKEN", "")
+    base = cfg.get("WOL_SERVICE_URL", "http://127.0.0.1:8091").rstrip("/")
+    if not admin_token or admin_token == "change-me":
+        sys.exit("WOL_ADMIN_TOKEN not configured (see president/wol/example.env)")
+    req = urllib.request.Request(
+        base + "/request", data=b"", method="POST",
+        headers={"X-Wake-Admin-Token": admin_token})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            body = json.load(resp)
+    except Exception as exc:
+        sys.exit(f"wake request to {base}/request failed: {exc}")
+    if body.get("wake"):
+        print("wake requested; the D1 will send the magic packet on its "
+              "next poll (within ~30 s)")
+        return 0
+    sys.exit(f"unexpected response from polling service: {body!r}")
 
 
 def main():
@@ -44,9 +73,14 @@ def main():
     ap.add_argument("--wait", type=int, default=0,
                     help="seconds to wait for bastion to answer on SSH afterwards")
     ap.add_argument("--bastion-ip", help="bastion tailnet IP (default 100.64.0.7)")
+    ap.add_argument("--request-wake", action="store_true",
+                    help="D1 polling path: POST /request to the wol service "
+                         "instead of sending the UDP trigger")
     args = ap.parse_args()
 
     cfg = load_config(args.config)
+    if args.request_wake:
+        return request_wake(cfg)
     broker_ip = args.ip or cfg.get("WOL_BROKER_IP", "")
     token = cfg.get("WOL_TOKEN", "")
     port = args.port or int(cfg.get("WOL_BROKER_PORT", "9000"))

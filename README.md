@@ -78,32 +78,65 @@ for the node in Headscale so it doesn't drop off after 180 days.
 The serial log then shows `connected, VPN IP 100.x.y.z, listening for
 triggers on UDP 9000`; note that IP for the president side.
 
-## ESP8266 D1 board (polling variant) — stage 1
+## ESP8266 D1 board (polling variant) — implemented
 
 The board actually on hand is a D1-class board with a micro-USB connector,
 confirmed over USB as an **ESP8266EX** with 4 MB flash behind a CH340 bridge
 (`/dev/ttyUSB0`). An ESP8266 cannot run MicroLink/WireGuard, so this variant
-uses polling instead: deep-sleep, wake every ~30 s, ask president over HTTPS
-whether a wake was requested, and send the magic packet if so. Average draw
-is ~0.05 W at a 30 s interval (vs ~0.15 W for the always-listening ESP32-C3).
+polls instead of listening:
 
-`firmware-d1/` currently holds the stage-1 bench firmware: serial banner with
-chip details, a WiFi scan, an optional connection attempt (credentials in the
-git-ignored `firmware-d1/include/secrets.h`), and a heartbeat loop. Build and
-flash it through the project flake:
+```
+wake page / president caller
+        |  POST /request (admin token, loopback on president)
+        v
+president wol service (president/wol/)   remembers "wake pending" 5 min
+        ^  GET /poll every 30 s (device token, TLS validated by the D1)
+        |
+ESP8266 D1 (firmware-d1/)  deep-sleeps 30 s between polls
+        |  Wake-on-LAN magic packet (LAN broadcast + unicast)
+        v
+bastion                             wakes, tailscale + services return
+```
+
+- **Firmware** (`firmware-d1/`, PlatformIO via the project flake): each wake
+  joins WiFi, syncs NTP (needed for TLS date validation), opens TLS to
+  `wol.stuff.jjay.dev` validating the chain against ISRG Root X1 (the anchor
+  for traefik's Let's Encrypt wildcard), polls with the device token, sends
+  the magic packet if `wake:true`, logs the whole cycle to serial, and
+  deep-sleeps 30 s. Every failure path is fail-closed: no WiFi/time/TLS/200
+  means no packet. Average draw as built is ~0.12 W at a 30 s interval,
+  dominated by the ~12 s of WiFi+NTP+TLS per wake.
+- **Hardware requirement:** the deep-sleep timer wake only fires with GPIO16
+  (header pin **D0**) wired to **RST**. On the confirmed clone that trace is
+  absent — bench-proven: exactly one poll per reset — so a jumper wire
+  D0 → RST must be fitted (board unplugged; with the antenna end up the left
+  row runs RST, A0, D0; bridge RST↔D0, skipping A0). Without it the board
+  polls once per power-on/reset and then stays asleep.
+- **President service** (`president/wol/`, standalone compose project deployed
+  at `/srv/apps/wol` on the existing `traefik` network): only three exact
+  traefik routes reach it — `GET /poll`, `POST /request`, `GET /healthz` —
+  plus a host fallback returning JSON 404/405. Device and admin tokens are
+  distinct 256-bit secrets compared in constant time, repeated auth failures
+  lock the source IP out, and the container runs non-root, read-only,
+  capability-free, memory-capped, publishing only a loopback port for the
+  president-local caller. `wake_bastion.py --request-wake` sets the flag.
+- **Verified end to end:** service auth/consume-once behaviour (local test),
+  D1 serial cycle (WiFi → NTP → TLS → `wake=true` → sent → sleep), and the
+  magic packet itself captured on bastion's LAN interface (6 × 102-byte UDP
+  packets to broadcast + unicast port 9).
 
 ```bash
 cp firmware-d1/include/secrets.h.example firmware-d1/include/secrets.h
-# edit secrets.h: WIFI_SSID / WIFI_PASSWORD (2.4 GHz home LAN)
+# edit secrets.h: WIFI_SSID / WIFI_PASSWORD / WOL_DEVICE_TOKEN (2.4 GHz LAN)
 
 nix develop -c pio run -d firmware-d1
 nix develop -c pio run -d firmware-d1 -t upload --upload-port /dev/ttyUSB0
-nix develop -c pio run -d firmware-d1 -t monitor --port /dev/ttyUSB0
 ```
 
-Next inputs needed from the owner: which SSID from the scan is the home
-2.4 GHz network, and its password. After that: the polling firmware itself
-and the small president-side polling endpoint it checks.
+Remaining manual steps: fit the D0→RST jumper, move the board to always-on
+LAN power (router USB or any 5 V supply on the same WiFi network — bastion's
+own USB depends on BIOS ErP), enable **Wake by PCI-E/PME** with ErP off in
+bastion's BIOS, then a supervised suspend → wake test.
 
 ## President side
 

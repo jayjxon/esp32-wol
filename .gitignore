@@ -4,5 +4,6 @@ firmware/sdkconfig.credentials
 firmware-d1/.pio/
 firmware-d1/include/secrets.h
 president/wake.env
+president/wol/wol.env
 __pycache__/
 *.pyc
