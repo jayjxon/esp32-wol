@@ -17,7 +17,9 @@ Security posture:
   * only three exact paths are routed to this service (traefik), and the
     handler itself rejects everything else;
   * repeated auth failures from one source IP are locked out;
-  * responses are cache-disabling JSON; tokens are never logged.
+  * responses are cache-disabling JSON; tokens are never logged;
+  * GET / serves a tiny wake page: the admin token is entered once and kept
+    in the browser's localStorage, never embedded in the page.
 """
 import hmac
 import json
@@ -40,6 +42,77 @@ _state_lock = threading.Lock()
 _pending_until = 0.0
 _failures = {}            # ip -> [epoch, ...]
 _blocked_until = {}       # ip -> epoch
+
+PAGE = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Wake bastion</title>
+<style>
+  :root { color-scheme: dark; }
+  body { font-family: system-ui, sans-serif; max-width: 32rem; margin: 3rem auto;
+         padding: 0 1rem; background: #111; color: #eee; }
+  h1 { font-size: 1.4rem; margin-bottom: .3rem; }
+  .hint { color: #999; font-size: .9rem; }
+  label { display: block; margin: 1.2rem 0 .3rem; }
+  input { width: 100%; padding: .5rem; font: inherit; box-sizing: border-box; }
+  button { padding: .6rem 1rem; font: inherit; margin: .6rem .5rem 0 0;
+           cursor: pointer; }
+  button:disabled { opacity: .5; cursor: wait; }
+  #status { margin-top: 1rem; min-height: 1.5em; color: #9cf; }
+</style>
+</head>
+<body>
+<h1>Wake bastion</h1>
+<p class="hint">The admin token stays in this browser (localStorage) and is sent
+only to this host's <code>/request</code> endpoint.</p>
+<label for="token">Admin token</label>
+<input id="token" type="password" autocomplete="off" spellcheck="false"
+       placeholder="64 hex characters">
+<div>
+  <button id="save">Save token</button>
+  <button id="wake">Wake bastion</button>
+</div>
+<p id="status"></p>
+<script>
+const $ = (id) => document.getElementById(id);
+$("token").value = localStorage.getItem("wolAdminToken") || "";
+$("save").addEventListener("click", () => {
+  localStorage.setItem("wolAdminToken", $("token").value.trim());
+  $("status").textContent = "Token saved in this browser.";
+});
+$("wake").addEventListener("click", async () => {
+  const token = $("token").value.trim();
+  if (!token) { $("status").textContent = "Enter the admin token first."; return; }
+  $("wake").disabled = true;
+  $("status").textContent = "Requesting wake...";
+  try {
+    const resp = await fetch("/request", {
+      method: "POST",
+      headers: { "X-Wake-Admin-Token": token }
+    });
+    if (resp.ok) {
+      $("status").textContent = "Wake requested at " +
+        new Date().toLocaleTimeString() +
+        " - the D1 sends the magic packet within ~40 s; the request stays valid for 5 min.";
+    } else if (resp.status === 401) {
+      $("status").textContent = "Rejected: wrong admin token.";
+    } else if (resp.status === 429) {
+      $("status").textContent = "Locked out after too many failures; try again in a few minutes.";
+    } else {
+      $("status").textContent = "Error: HTTP " + resp.status;
+    }
+  } catch (err) {
+    $("status").textContent = "Network error: " + err;
+  } finally {
+    setTimeout(() => { $("wake").disabled = false; }, 5000);
+  }
+});
+</script>
+</body>
+</html>
+"""
 
 
 def _check_lockout(ip):
@@ -86,6 +159,22 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(body)
 
+    def _send_html(self, body):
+        data = body.encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'none'; script-src 'unsafe-inline'; "
+            "style-src 'unsafe-inline'; connect-src 'self'; "
+            "base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
     def _authorized(self, header, expected):
         given = self.headers.get(header, "")
         return bool(expected) and hmac.compare_digest(given, expected)
@@ -118,7 +207,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         global _pending_until
         path = self.path.split("?", 1)[0]
-        if path == "/healthz":
+        if path == "/":
+            self._send_html(PAGE)
+        elif path == "/healthz":
             self._send_json(200, {"ok": True})
         elif path == "/poll":
             if not self._guard("X-Wake-Device-Token", DEVICE_TOKEN):
