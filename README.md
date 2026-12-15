@@ -87,7 +87,7 @@ polls instead of listening:
 
 ```
 wake page / president caller
-        |  POST /request (admin token, loopback on president)
+        |  POST /request (authentik identity, or admin token from president)
         v
 president wol service (president/wol/)   remembers "wake pending" 5 min
         ^  GET /poll every 30 s (device token, TLS validated by the D1)
@@ -121,8 +121,9 @@ bastion                             wakes, tailscale + services return
 - **President service** (`president/wol/`, standalone compose project deployed
   at `/srv/apps/wol` on the existing `traefik` network): only three exact
   traefik routes reach it — `GET /poll`, `POST /request`, `GET /healthz` —
-  plus a host fallback: `GET /` serves a small wake page (the admin token is
-  entered once and kept in the browser, never in the page), everything else
+  plus a host fallback: `GET /` serves a small wake page behind authentik
+  forward auth (no token in the browser; the verified identity header is
+  accepted by `/request`, and admin-token callers still work), everything else
   on that host gets JSON 404/405. Device and admin tokens are
   distinct 256-bit secrets compared in constant time, repeated auth failures
   lock the source IP out, and the container runs non-root, read-only,

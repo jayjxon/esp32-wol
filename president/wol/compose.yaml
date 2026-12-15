@@ -34,6 +34,16 @@ services:
             - traefik
         labels:
             traefik.enable: true
+            # The wake page and the admin action are behind authentik forward
+            # auth (middlewares-authentik@file, defined in traefik's file
+            # config). /poll keeps its own device token and /healthz stays open,
+            # so neither router carries the middleware: the D1 has no browser
+            # session.
+            traefik.http.routers.wol-page.rule: "Host(`wol.stuff.jjay.dev`) && Path(`/`) && Method(`GET`)"
+            traefik.http.routers.wol-page.entrypoints: websecure
+            traefik.http.routers.wol-page.service: wol-svc
+            traefik.http.routers.wol-page.priority: 102
+            traefik.http.routers.wol-page.middlewares: middlewares-authentik@file
             traefik.http.routers.wol-poll.rule: "Host(`wol.stuff.jjay.dev`) && Path(`/poll`) && Method(`GET`)"
             traefik.http.routers.wol-poll.entrypoints: websecure
             traefik.http.routers.wol-poll.service: wol-svc
@@ -42,6 +52,7 @@ services:
             traefik.http.routers.wol-request.entrypoints: websecure
             traefik.http.routers.wol-request.service: wol-svc
             traefik.http.routers.wol-request.priority: 101
+            traefik.http.routers.wol-request.middlewares: middlewares-authentik@file
             traefik.http.routers.wol-health.rule: "Host(`wol.stuff.jjay.dev`) && Path(`/healthz`) && Method(`GET`)"
             traefik.http.routers.wol-health.entrypoints: websecure
             traefik.http.routers.wol-health.service: wol-svc

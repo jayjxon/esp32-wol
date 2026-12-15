@@ -18,10 +18,13 @@ Security posture:
     handler itself rejects everything else;
   * repeated auth failures from one source IP are locked out;
   * responses are cache-disabling JSON; tokens are never logged;
-  * GET / serves a tiny wake page: the admin token is entered once and kept
-    in the browser's localStorage, never embedded in the page.
+  * GET / serves a tiny wake page: the browser is authenticated by traefik's
+    authentik forward-auth, which overwrites X-authentik-username with the
+    verified identity, and /request accepts that identity in place of the
+    admin token (token callers keep working).
 """
 import hmac
+import html
 import json
 import os
 import secrets
@@ -65,39 +68,24 @@ PAGE = """<!doctype html>
 </head>
 <body>
 <h1>Wake bastion</h1>
-<p class="hint">The admin token stays in this browser (localStorage) and is sent
-only to this host's <code>/request</code> endpoint.</p>
-<label for="token">Admin token</label>
-<input id="token" type="password" autocomplete="off" spellcheck="false"
-       placeholder="64 hex characters">
+<p class="hint">%WHO%</p>
 <div>
-  <button id="save">Save token</button>
   <button id="wake">Wake bastion</button>
 </div>
 <p id="status"></p>
 <script>
 const $ = (id) => document.getElementById(id);
-$("token").value = localStorage.getItem("wolAdminToken") || "";
-$("save").addEventListener("click", () => {
-  localStorage.setItem("wolAdminToken", $("token").value.trim());
-  $("status").textContent = "Token saved in this browser.";
-});
 $("wake").addEventListener("click", async () => {
-  const token = $("token").value.trim();
-  if (!token) { $("status").textContent = "Enter the admin token first."; return; }
   $("wake").disabled = true;
   $("status").textContent = "Requesting wake...";
   try {
-    const resp = await fetch("/request", {
-      method: "POST",
-      headers: { "X-Wake-Admin-Token": token }
-    });
+    const resp = await fetch("/request", { method: "POST" });
     if (resp.ok) {
       $("status").textContent = "Wake requested at " +
         new Date().toLocaleTimeString() +
         " - the D1 sends the magic packet within ~40 s; the request stays valid for 5 min.";
     } else if (resp.status === 401) {
-      $("status").textContent = "Rejected: wrong admin token.";
+      $("status").textContent = "Not authorized - sign in through Authentik first.";
     } else if (resp.status === 429) {
       $("status").textContent = "Locked out after too many failures; try again in a few minutes.";
     } else {
@@ -179,14 +167,16 @@ class Handler(BaseHTTPRequestHandler):
         given = self.headers.get(header, "")
         return bool(expected) and hmac.compare_digest(given, expected)
 
-    def _guard(self, header, expected):
+    def _guard(self, header, expected, allow_authentik=False):
         """True if authorized; otherwise the error response has been sent."""
         wait = _check_lockout(self.client_address[0])
         if wait:
             self._send_json(429, {"error": "locked out"},
                             {"Retry-After": str(wait)})
             return False
-        if not self._authorized(header, expected):
+        authorized = self._authorized(header, expected) or (
+            allow_authentik and bool(self.headers.get("X-authentik-username")))
+        if not authorized:
             _record_failure(self.client_address[0])
             self._send_json(401, {"error": "unauthorized"})
             return False
@@ -208,7 +198,12 @@ class Handler(BaseHTTPRequestHandler):
         global _pending_until
         path = self.path.split("?", 1)[0]
         if path == "/":
-            self._send_html(PAGE)
+            user = self.headers.get("X-authentik-username", "")
+            who = ("Signed in as <strong>%s</strong>." % html.escape(user)
+                   if user else
+                   "Not signed in through Authentik - open this page via its "
+                   "public URL.")
+            self._send_html(PAGE.replace("%WHO%", who))
         elif path == "/healthz":
             self._send_json(200, {"ok": True})
         elif path == "/poll":
@@ -231,7 +226,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/request":
             if not self._drain_small_body():
                 return
-            if not self._guard("X-Wake-Admin-Token", ADMIN_TOKEN):
+            if not self._guard("X-Wake-Admin-Token", ADMIN_TOKEN,
+                               allow_authentik=True):
                 return
             with _state_lock:
                 _pending_until = time.monotonic() + WAKE_TTL_S
