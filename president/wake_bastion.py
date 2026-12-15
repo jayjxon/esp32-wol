@@ -19,6 +19,7 @@ Usage:
     wake_bastion.py --wait 180     # also wait until bastion answers on SSH
     wake_bastion.py --request-wake # D1 path: ask the polling service to wake
                                    # bastion on the D1's next poll (<=30 s)
+    wake_bastion.py --request-wake --wait 180  # ...and wait for SSH to answer
 """
 import argparse
 import json
@@ -65,6 +66,21 @@ def request_wake(cfg):
     sys.exit(f"unexpected response from polling service: {body!r}")
 
 
+def wait_for_bastion(bastion_ip, seconds):
+    """Poll bastion's SSH port until it answers or the timeout expires."""
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.settimeout(3)
+            if probe.connect_ex((bastion_ip, 22)) == 0:
+                print(f"bastion is up at {bastion_ip}:22")
+                return 0
+        time.sleep(5)
+    print(f"bastion did not answer on {bastion_ip}:22 within {seconds}s",
+          file=sys.stderr)
+    return 1
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--config", default="/srv/apps/wol/wake.env")
@@ -79,12 +95,15 @@ def main():
     args = ap.parse_args()
 
     cfg = load_config(args.config)
+    bastion_ip = args.bastion_ip or cfg.get("BASTION_IP", "100.64.0.7")
     if args.request_wake:
-        return request_wake(cfg)
+        rc = request_wake(cfg)
+        if rc == 0 and args.wait:
+            return wait_for_bastion(bastion_ip, args.wait)
+        return rc
     broker_ip = args.ip or cfg.get("WOL_BROKER_IP", "")
     token = cfg.get("WOL_TOKEN", "")
     port = args.port or int(cfg.get("WOL_BROKER_PORT", "9000"))
-    bastion_ip = args.bastion_ip or cfg.get("BASTION_IP", "100.64.0.7")
     if not broker_ip or not token or token == "change-me":
         sys.exit("WOL_BROKER_IP/WOL_TOKEN not configured (see wake.env.example)")
 
@@ -96,17 +115,7 @@ def main():
             time.sleep(1)
 
     if args.wait:
-        deadline = time.time() + args.wait
-        while time.time() < deadline:
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-                probe.settimeout(3)
-                if probe.connect_ex((bastion_ip, 22)) == 0:
-                    print(f"bastion is up at {bastion_ip}:22")
-                    return 0
-            time.sleep(5)
-        print(f"bastion did not answer on {bastion_ip}:22 within {args.wait}s",
-              file=sys.stderr)
-        return 1
+        return wait_for_bastion(bastion_ip, args.wait)
     return 0
 
 
